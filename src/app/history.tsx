@@ -1,11 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { BarChart } from 'react-native-gifted-charts';
 import { history, type HistorySummary, type LogRow } from '../lib/api';
 import { colors, radius, spacing } from '../lib/theme';
 
 // ======================================================================
 // คนที่ 2 — History & Analytics
 // ดึง log ทุก event ON/OFF + สรุปสถิติ (ใช้ SQL query/filter/aggregate ที่ backend)
+//
+// เส้นทางของข้อมูลทั้งหมด:
+//   ตาราง logs (MySQL)
+//     → getLogs.php / getSummary.php  (รัน SQL อยู่ที่ XAMPP)
+//       → src/lib/api.ts              (ตัวกลางเรียก fetch)
+//         → หน้านี้                    (เอามาแสดงผล)
+//
+// กราฟแท่งใช้ library "react-native-gifted-charts"
+// เหตุผลที่ใช้ library แทนการวาดเอง:
+//   - ไม่ต้องคำนวณความสูงแท่งเป็นพิกเซลเอง
+//   - ได้แกน Y + เส้น grid ที่อ่านค่าได้จริง (ของที่วาดเองไม่มีแกน)
+//   - แท่งเริ่มจาก 0 เสมอ สัดส่วนความสูงจึงตรงกับค่าจริง
 // ======================================================================
 function fmtDuration(sec: number) {
   const h = Math.floor(sec / 3600);
@@ -42,7 +55,37 @@ export default function HistoryScreen() {
     load();
   }, [load]);
 
-  const maxCount = Math.max(1, ...(summary?.perDay.map((d) => d.onCount) ?? [1]));
+  // ────────────────────────────────────────────────────────────────────
+  // เตรียมข้อมูลป้อนให้กราฟแท่ง
+  //
+  // ข้อมูลต้นทาง: getSummary.php รัน SQL นี้แล้วส่งกลับมาเป็น summary.perDay
+  //     SELECT DATE(timestamp) AS day, COUNT(*) AS onCount
+  //     FROM logs
+  //     WHERE event = 'ON'
+  //       AND timestamp >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
+  //     GROUP BY DATE(timestamp)
+  //     ORDER BY day ASC
+  //
+  // หน้าตาข้อมูลที่ได้: [{ day: "2026-08-13", onCount: 4 }, ...]
+  //
+  // *** ข้อสังเกตสำคัญ ***
+  // GROUP BY จะคืนเฉพาะ "วันที่มีการเปิดไฟ" เท่านั้น
+  // วันไหนไม่มีใครเปิดไฟเลย จะไม่มีแท่งของวันนั้น (ไม่ใช่แท่งสูง 0)
+  // กราฟจึงอาจมีน้อยกว่า 7 แท่งได้
+  //
+  // งานของเราเหลือแค่เปลี่ยนชื่อ key ให้ตรงกับที่ BarChart ต้องการ:
+  //     value      → ค่าของแท่ง (library เอาไปคำนวณความสูง + แกน Y ให้เอง)
+  //     label      → ข้อความใต้แท่ง
+  //     frontColor → สีแท่ง
+  //
+  // ?? คือ nullish coalescing — ถ้า summary ยังเป็น null (ยังโหลดไม่เสร็จ)
+  // ให้ใช้ array ว่างแทน จะได้ไม่ error ตอน .map()
+  // ────────────────────────────────────────────────────────────────────
+  const barData = (summary?.perDay ?? []).map((d) => ({
+    value: d.onCount,
+    label: d.day.slice(5), // "2026-08-13" → "08-13" (ตัดปีออก ให้ป้ายใต้แท่งสั้นลง)
+    frontColor: colors.primary,
+  }));
 
   return (
     <ScrollView
@@ -64,16 +107,32 @@ export default function HistoryScreen() {
       {/* กราฟแท่งย้อนหลัง 7 วัน */}
       <View style={styles.card}>
         <Text style={styles.cardTitle}>จำนวนครั้งที่เปิดไฟ (7 วันล่าสุด)</Text>
-        {summary && summary.perDay.length > 0 ? (
-          <View style={styles.chart}>
-            {summary.perDay.map((d) => (
-              <View key={d.day} style={styles.bar}>
-                <Text style={styles.barVal}>{d.onCount}</Text>
-                <View style={[styles.barFill, { height: 20 + (d.onCount / maxCount) * 110 }]} />
-                <Text style={styles.barDay}>{d.day.slice(5)}</Text>
-              </View>
-            ))}
-          </View>
+        {barData.length > 0 ? (
+          <BarChart
+            data={barData}
+            /* ---------- ขนาดและระยะห่าง (หน่วยเป็น px) ---------- */
+            barWidth={22} /* ความกว้างของแต่ละแท่ง */
+            spacing={14} /* ช่องว่างระหว่างแท่ง */
+            initialSpacing={10} /* ระยะจากแกน Y ถึงแท่งแรก */
+            roundedTop /* ทำหัวแท่งให้มน */
+            /* ---------- แกน Y (library คำนวณให้เองทั้งหมด) ----------
+             * noOfSections = จำนวนขั้นบนแกน Y
+             * library จะหาค่าสูงสุดในข้อมูล แล้วปัดขึ้นเป็นเลขกลม ๆ
+             * จากนั้นแบ่งเป็น 4 ขั้นเท่า ๆ กัน พร้อมวาดเส้น grid ให้
+             * → เราไม่ต้องเขียนสูตรแปลงค่าเป็นความสูงพิกเซลเองเลย       */
+            noOfSections={4}
+            /* ---------- ตัวเลขบนหัวแท่ง ---------- */
+            showValuesAsTopLabel /* โชว์ค่าตัวเลขลอยอยู่เหนือแท่ง */
+            topLabelTextStyle={{ color: colors.textDim, fontSize: 11 }}
+            /* ---------- ปรับสีให้เข้ากับธีมมืดของแอป ----------
+             * ถ้าไม่ตั้งค่าพวกนี้ ตัวหนังสือจะเป็นสีดำ มองไม่เห็นบนพื้นเข้ม */
+            isAnimated /* แท่งค่อย ๆ ยืดขึ้นตอนเปิดหน้า */
+            yAxisTextStyle={{ color: colors.textDim, fontSize: 11 }} /* ตัวเลขแกน Y */
+            xAxisLabelTextStyle={{ color: colors.textDim, fontSize: 10 }} /* ป้ายวันที่ใต้แท่ง */
+            yAxisColor={colors.border} /* เส้นแกนตั้ง */
+            xAxisColor={colors.border} /* เส้นแกนนอน */
+            rulesColor={colors.border} /* เส้น grid แนวนอน */
+          />
         ) : (
           <Text style={styles.empty}>ยังไม่มีข้อมูล — ลองเปิด/ปิดไฟจากหน้า “ตรวจจับ”</Text>
         )}
@@ -131,11 +190,8 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   cardTitle: { color: colors.text, fontSize: 16, fontWeight: '700' },
-  chart: { flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-around', height: 170, gap: spacing.xs },
-  bar: { alignItems: 'center', gap: 4, flex: 1 },
-  barVal: { color: colors.textDim, fontSize: 11 },
-  barFill: { width: 22, backgroundColor: colors.primary, borderRadius: 5 },
-  barDay: { color: colors.textDim, fontSize: 10 },
+  /* หมายเหตุ: ไม่มี style ของกราฟแล้ว เพราะ BarChart จัดการหน้าตาให้เองทั้งหมด
+   * (เวอร์ชันเดิมที่วาดแท่งเองต้องมี chart / bar / barFill / barVal / barDay) */
   empty: { color: colors.textDim, fontSize: 13, paddingVertical: spacing.sm },
   filterRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   filterBtn: {
